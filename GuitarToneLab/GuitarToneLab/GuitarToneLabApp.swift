@@ -2,7 +2,7 @@
 //  GuitarToneLabApp.swift
 //  GuitarToneLab
 //
-//  Created by 심주흔 on 1/23/26.
+//  Created by simjuheun on 1/26/26.
 //
 
 import SwiftUI
