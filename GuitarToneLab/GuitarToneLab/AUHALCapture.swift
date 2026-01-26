@@ -198,11 +198,22 @@ final class AUHALCapture: AudioCapture {
             return status
         }
 
-        let inv = 1.0 / Float(channelCount)
+        var maxCh = 0
+        var maxEnergy: Double = -1
+        for ch in 0..<channelCount {
+            var e: Double = 0
+            for i in 0..<n {
+                let v = channelBuffers[ch][i]
+                e += Double(v) * Double(v)
+            }
+            if e > maxEnergy {
+                maxEnergy = e
+                maxCh = ch
+            }
+        }
+
         for i in 0..<n {
-            var s: Float = 0
-            for ch in 0..<channelCount { s += channelBuffers[ch][i] }
-            monoBuffer[i] = s * inv
+            monoBuffer[i] = channelBuffers[maxCh][i]
         }
 
         let now = CFAbsoluteTimeGetCurrent()
@@ -217,7 +228,7 @@ final class AUHALCapture: AudioCapture {
             }
             let rms = sqrt(sumSquares / Double(n))
             let first = monoBuffer.prefix(5).map { String(format: "%.6f", $0) }.joined(separator: ",")
-            print("[AudioDiag] backend=AUHAL bytes=\(bytesPerBuffer) ch=\(channelCount) rms=\(String(format: "%.6f", rms)) peak=\(String(format: "%.6f", Double(peak))) first=[\(first)]")
+            print("[AudioDiag] backend=AUHAL bytes=\(bytesPerBuffer) ch=\(channelCount) maxCh=\(maxCh) rms=\(String(format: "%.6f", rms)) peak=\(String(format: "%.6f", Double(peak))) first=[\(first)]")
         }
 
         let mono = Array(monoBuffer[0..<n])

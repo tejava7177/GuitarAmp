@@ -23,6 +23,9 @@ final class TunerViewModel: ObservableObject {
     private let detector = PitchDetector()
     private var capture: AudioCapture?
     private let analysisQueue = DispatchQueue(label: "tuner.vm.analysis", qos: .userInitiated)
+    private var rollingBuffer: [Float] = []
+    private let detectWindowSize = 2048
+    private let hopSize = 512
 
     // MARK: - Public API
 
@@ -91,27 +94,51 @@ final class TunerViewModel: ObservableObject {
             self.confidence = 0
             self.isRunning = false
         }
+        rollingBuffer.removeAll(keepingCapacity: true)
     }
 
     // MARK: - Binding samples
 
     private func bind(capture: AudioCapture) {
+        print("[VM] bind() called")
+
         capture.onSamples = { [weak self] mono, sr in
             guard let self else { return }
 
-            // mode를 먼저 복사해두면(값 타입) Sendable/actor 문제 줄어듦
             let localMode = self.mode
 
             self.analysisQueue.async { [weak self] in
                 guard let self else { return }
-                let result = self.detector.detect(samples: mono, sampleRate: sr, mode: localMode)
+                self.rollingBuffer.append(contentsOf: mono)
+
+                let maxKeep = self.detectWindowSize * 4
+                if self.rollingBuffer.count > maxKeep {
+                    self.rollingBuffer.removeFirst(self.rollingBuffer.count - maxKeep)
+                }
+
+                guard self.rollingBuffer.count >= self.detectWindowSize else { return }
+
+                let start = self.rollingBuffer.count - self.detectWindowSize
+                let window = Array(self.rollingBuffer[start..<self.rollingBuffer.count])
+
+                let result = self.detector.detect(samples: window, sampleRate: sr, mode: localMode)
+
+                if self.rollingBuffer.count >= self.hopSize {
+                    self.rollingBuffer.removeFirst(self.hopSize)
+                } else {
+                    self.rollingBuffer.removeAll(keepingCapacity: true)
+                }
 
                 DispatchQueue.main.async {
                     self.confidence = result.confidence
-                    if let f = result.frequency { self.frequency = f }
+                    if let f = result.frequency {
+                        self.frequency = f
+                    }
                 }
             }
         }
+
+        print("[VM] bind() finished")
     }
 
     // MARK: - UI Text
