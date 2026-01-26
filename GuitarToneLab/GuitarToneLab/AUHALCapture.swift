@@ -14,24 +14,18 @@ final class AUHALCapture: AudioCapture {
     private let analysisQueue = DispatchQueue(label: "capture.auhal.analysis", qos: .userInitiated)
 
     // Render buffer settings
-    private let framesPerBuffer: UInt32 = 4096 // 2048 -> 4096 (저음 안정 + detector 조건과 맞춤)
-    private var deviceChannelCount: Int = 1
+    private var maxFrames: Int = 4096
 
     // Non-interleaved channel buffers (Float)
-    private var channelBuffers: [UnsafeMutablePointer<Float>] = []
-    private var channelBufferBytes: UInt32 = 0
-
-    // Double buffer for mono copy (to avoid Swift exclusivity crashes)
-    private var monoBufferA: [Float] = []
-    private var monoBufferB: [Float] = []
-    private var useA: Bool = true
-    private let inFlight = DispatchSemaphore(value: 1) // analysis backlog 방지
+    private var channelBuffers: [[Float]] = []
+    private var monoBuffer: [Float] = []
 
     // For diagnostics
     private var currentDeviceID: AudioDeviceID = 0
     private var currentDeviceName: String = "unknown"
     private var currentDeviceUID: String = "unknown"
-    private var lastDiagTime: TimeInterval = 0
+    private var lastRenderErrorTime: TimeInterval = 0
+    private var lastSampleLogTime: TimeInterval = 0
 
     init(selectedDeviceID: AudioDeviceID? = nil) {
         self.selectedDeviceID = selectedDeviceID
@@ -78,9 +72,10 @@ final class AUHALCapture: AudioCapture {
             return try getDefaultInputDeviceID()
         }()
 
+        var deviceIDVar = deviceID
         status = AudioUnitSetProperty(au, kAudioOutputUnitProperty_CurrentDevice,
                                       kAudioUnitScope_Global, 0,
-                                      varCopy(deviceID), UInt32(MemoryLayout<AudioDeviceID>.size))
+                                      &deviceIDVar, UInt32(MemoryLayout<AudioDeviceID>.size))
         guard status == noErr else { throw err(status, "Set CurrentDevice") }
 
         currentDeviceID = deviceID
@@ -92,13 +87,13 @@ final class AUHALCapture: AudioCapture {
         // 4) 장치 입력 포맷 읽기
         if let asbd = getDeviceInputStreamFormat(deviceID: deviceID) {
             if asbd.mSampleRate > 0 { sampleRate = asbd.mSampleRate }
-            deviceChannelCount = max(1, Int(asbd.mChannelsPerFrame))
+            channelCount = max(1, Int(asbd.mChannelsPerFrame))
             print("[AudioDiag] backend=AUHAL deviceASBD sampleRate=\(asbd.mSampleRate) ch=\(asbd.mChannelsPerFrame)")
         } else {
-            deviceChannelCount = 1
+            channelCount = 1
         }
 
-        // 5) AUHAL 출력(busr=1) 포맷 설정: Float32 non-interleaved, deviceChannelCount로 요청
+        // 5) AUHAL 출력(busr=1) 포맷 설정: Float32 non-interleaved, device 채널 수로 요청
         var outASBD = AudioStreamBasicDescription(
             mSampleRate: sampleRate,
             mFormatID: kAudioFormatLinearPCM,
@@ -106,7 +101,7 @@ final class AUHALCapture: AudioCapture {
             mBytesPerPacket: 4,
             mFramesPerPacket: 1,
             mBytesPerFrame: 4,
-            mChannelsPerFrame: UInt32(deviceChannelCount),
+            mChannelsPerFrame: UInt32(channelCount),
             mBitsPerChannel: 32,
             mReserved: 0
         )
@@ -116,17 +111,7 @@ final class AUHALCapture: AudioCapture {
                                       &outASBD, UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
         guard status == noErr else { throw err(status, "Set StreamFormat(Output bus=1)") }
 
-        channelCount = deviceChannelCount
-
-        // 6) 채널 버퍼들 준비(각 채널 별)
-        allocateChannelBuffers(channels: deviceChannelCount, frames: Int(framesPerBuffer))
-
-        // mono 더블 버퍼 준비
-        monoBufferA = Array(repeating: 0, count: Int(framesPerBuffer))
-        monoBufferB = Array(repeating: 0, count: Int(framesPerBuffer))
-        useA = true
-
-        // 7) Input callback 설정
+        // 6) Input callback 설정
         var callback = AURenderCallbackStruct(
             inputProc: auhalInputCallback,
             inputProcRefCon: UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
@@ -137,7 +122,7 @@ final class AUHALCapture: AudioCapture {
                                       &callback, UInt32(MemoryLayout<AURenderCallbackStruct>.size))
         guard status == noErr else { throw err(status, "SetInputCallback") }
 
-        // 8) Initialize + Start
+        // 7) Initialize + Start
         status = AudioUnitInitialize(au)
         guard status == noErr else { throw err(status, "AudioUnitInitialize") }
 
@@ -151,79 +136,94 @@ final class AUHALCapture: AudioCapture {
         AudioUnitUninitialize(au)
         AudioComponentInstanceDispose(au)
         audioUnit = nil
-        freeChannelBuffers()
     }
 
     // MARK: - Render callback target
-    fileprivate func renderAndDispatch(ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
-                                       timeStamp: UnsafePointer<AudioTimeStamp>,
-                                       numFrames: UInt32) -> OSStatus {
-        guard let au = audioUnit else { return noErr }
+    fileprivate func handleAUHALInput(
+      ioActionFlags: UnsafeMutablePointer<AudioUnitRenderActionFlags>,
+      timeStamp: UnsafePointer<AudioTimeStamp>,
+      numFrames: UInt32
+    ) -> OSStatus {
+        guard let au = self.audioUnit else { return noErr }
+
         let n = Int(numFrames)
         if n <= 0 { return noErr }
-        if n > Int(framesPerBuffer) { return noErr } // guard
 
-        // Render into our non-interleaved buffers
-        var abl = makeAudioBufferList(numFrames: numFrames, channels: deviceChannelCount)
-        let status = AudioUnitRender(au, ioActionFlags, timeStamp, 1, numFrames, &abl)
-        if status != noErr { return status }
-
-        // Decide which channel has max RMS (cheap)
-        var maxCh = 0
-        var maxRms = 0.0
-
-        for ch in 0..<deviceChannelCount {
-            let ptr = channelBuffers[ch]
-            var ss: Double = 0
-            var i = 0
-            while i < n {
-                let v = Double(ptr[i])
-                ss += v * v
-                i += 1
+        if channelBuffers.count != channelCount {
+            channelBuffers = Array(repeating: Array(repeating: 0, count: maxFrames), count: channelCount)
+        }
+        if n > maxFrames {
+            maxFrames = n
+            for ch in 0..<channelCount {
+                channelBuffers[ch] = Array(repeating: 0, count: maxFrames)
             }
-            let rms = sqrt(ss / Double(n))
-            if rms > maxRms {
-                maxRms = rms
-                maxCh = ch
+        }
+        if monoBuffer.count < n { monoBuffer = Array(repeating: 0, count: n) }
+
+        let bytesPerBuffer = UInt32(n * MemoryLayout<Float>.size)
+        let bufferListSize =
+            MemoryLayout<AudioBufferList>.size + MemoryLayout<AudioBuffer>.size * max(0, channelCount - 1)
+
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: bufferListSize,
+                                                   alignment: MemoryLayout<AudioBufferList>.alignment)
+        raw.initializeMemory(as: UInt8.self, repeating: 0, count: bufferListSize)
+        defer { raw.deallocate() }
+
+        let abl = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        abl.pointee.mNumberBuffers = UInt32(channelCount)
+
+        for ch in 0..<channelCount {
+            channelBuffers[ch].withUnsafeMutableBufferPointer { buf in
+                let ptr = UnsafeMutableRawPointer(buf.baseAddress!)
+                let audioBuffer = AudioBuffer(
+                    mNumberChannels: 1,
+                    mDataByteSize: bytesPerBuffer,
+                    mData: ptr
+                )
+                withUnsafeMutablePointer(to: &abl.pointee.mBuffers) { firstBufferPtr in
+                    firstBufferPtr.withMemoryRebound(to: AudioBuffer.self, capacity: channelCount) { p in
+                        p[ch] = audioBuffer
+                    }
+                }
             }
         }
 
-        // backlog 방지: 분석이 밀리면 프레임 드랍(안정성 우선)
-        if inFlight.wait(timeout: .now()) != .success {
-            return noErr
-        }
-
-        // Copy selected channel samples into double buffer (NO array alloc here)
-        if useA {
-            monoBufferA.withUnsafeMutableBufferPointer { dst in
-                dst.baseAddress!.assign(from: channelBuffers[maxCh], count: n)
-            }
-        } else {
-            monoBufferB.withUnsafeMutableBufferPointer { dst in
-                dst.baseAddress!.assign(from: channelBuffers[maxCh], count: n)
-            }
-        }
-        let usedA = useA
-        useA.toggle()
-
-        // Dispatch analysis: 여기서 [Float] 생성(오디오 스레드 밖)
-        analysisQueue.async { [weak self] in
-            guard let self else { return }
-            let mono: [Float] = usedA ? Array(self.monoBufferA[0..<n]) : Array(self.monoBufferB[0..<n])
-
-            // diagnostics (1/sec)
+        let status = AudioUnitRender(au, ioActionFlags, timeStamp, 1, numFrames, abl)
+        if status != noErr {
             let now = CFAbsoluteTimeGetCurrent()
-            if now - self.lastDiagTime >= 1.0 {
-                self.lastDiagTime = now
-                let peak = mono.max(by: { abs($0) < abs($1) }) ?? 0
-                let rms = sqrt(mono.reduce(0.0) { $0 + Double($1) * Double($1) } / Double(mono.count))
-                print(String(format: "[AudioDiag] backend=AUHAL device=\"%@\" id=%d ch=%d maxCh=%d rms=%.6f peak=%.6f",
-                             self.currentDeviceName, self.currentDeviceID,
-                             self.deviceChannelCount, maxCh, rms, Double(abs(peak))))
+            if now - lastRenderErrorTime >= 1.0 {
+                lastRenderErrorTime = now
+                print("[AudioDiag] backend=AUHAL AudioUnitRender error status=\(status)")
             }
+            return status
+        }
 
+        let inv = 1.0 / Float(channelCount)
+        for i in 0..<n {
+            var s: Float = 0
+            for ch in 0..<channelCount { s += channelBuffers[ch][i] }
+            monoBuffer[i] = s * inv
+        }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastSampleLogTime >= 1.0 {
+            lastSampleLogTime = now
+            var sumSquares: Double = 0
+            var peak: Float = 0
+            for v in monoBuffer {
+                let av = abs(v)
+                if av > peak { peak = av }
+                sumSquares += Double(v) * Double(v)
+            }
+            let rms = sqrt(sumSquares / Double(n))
+            let first = monoBuffer.prefix(5).map { String(format: "%.6f", $0) }.joined(separator: ",")
+            print("[AudioDiag] backend=AUHAL bytes=\(bytesPerBuffer) ch=\(channelCount) rms=\(String(format: "%.6f", rms)) peak=\(String(format: "%.6f", Double(peak))) first=[\(first)]")
+        }
+
+        let mono = Array(monoBuffer[0..<n])
+        self.analysisQueue.async { [weak self] in
+            guard let self else { return }
             self.onSamples?(mono, self.sampleRate)
-            self.inFlight.signal()
         }
 
         return noErr
@@ -276,64 +276,6 @@ final class AUHALCapture: AudioCapture {
         return (getString(kAudioObjectPropertyName), getString(kAudioDevicePropertyDeviceUID))
     }
 
-    private func allocateChannelBuffers(channels: Int, frames: Int) {
-        freeChannelBuffers()
-        channelBufferBytes = UInt32(frames * MemoryLayout<Float>.size)
-        channelBuffers = (0..<channels).map { _ in
-            let p = UnsafeMutablePointer<Float>.allocate(capacity: frames)
-            p.initialize(repeating: 0, count: frames)
-            return p
-        }
-    }
-
-    private func freeChannelBuffers() {
-        for p in channelBuffers {
-            p.deinitialize(count: Int(framesPerBuffer))
-            p.deallocate()
-        }
-        channelBuffers.removeAll()
-    }
-
-    private func makeAudioBufferList(numFrames: UInt32, channels: Int) -> AudioBufferList {
-        // We build a fixed-size AudioBufferList with `channels` buffers (non-interleaved)
-        // Each buffer points to channelBuffers[ch]
-        let bytes = UInt32(Int(numFrames) * MemoryLayout<Float>.size)
-
-        // AudioBufferList in Swift with variable buffers is annoying; easiest is to build with max=1 and ignore?
-        // We'll use `AudioBufferList` with the first buffer, and manually create a stack array of AudioBuffer then copy into it.
-        // But CoreAudio expects contiguous AudioBufferList layout.
-        // Therefore, we’ll construct it as:
-        // AudioBufferList(mNumberBuffers: UInt32(channels), mBuffers: firstBuffer)
-        // and then we write into the trailing buffers via withUnsafeMutablePointer.
-
-        var abl = AudioBufferList(
-            mNumberBuffers: UInt32(channels),
-            mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: bytes, mData: UnsafeMutableRawPointer(channelBuffers[0]))
-        )
-
-        withUnsafeMutablePointer(to: &abl) { ablPtr in
-            let audioBufferListPtr = UnsafeMutableRawPointer(ablPtr).bindMemory(to: AudioBufferList.self, capacity: 1)
-            let buffersPtr = UnsafeMutableRawPointer(&audioBufferListPtr.pointee.mBuffers)
-                .bindMemory(to: AudioBuffer.self, capacity: channels)
-
-            for ch in 0..<channels {
-                buffersPtr[ch] = AudioBuffer(
-                    mNumberChannels: 1,
-                    mDataByteSize: bytes,
-                    mData: UnsafeMutableRawPointer(channelBuffers[ch])
-                )
-            }
-        }
-
-        return abl
-    }
-
-    private func varCopy<T>(_ value: T) -> UnsafeMutablePointer<T> {
-        let p = UnsafeMutablePointer<T>.allocate(capacity: 1)
-        p.initialize(to: value)
-        return p
-    }
-
     var diagnosticsDeviceDescription: String {
         "device=\"\(currentDeviceName)\" id=\(currentDeviceID)"
     }
@@ -349,5 +291,9 @@ private func auhalInputCallback(
     ioData: UnsafeMutablePointer<AudioBufferList>?
 ) -> OSStatus {
     let selfRef = Unmanaged<AUHALCapture>.fromOpaque(inRefCon).takeUnretainedValue()
-    return selfRef.renderAndDispatch(ioActionFlags: ioActionFlags, timeStamp: inTimeStamp, numFrames: inNumberFrames)
+    return selfRef.handleAUHALInput(
+        ioActionFlags: ioActionFlags,
+        timeStamp: inTimeStamp,
+        numFrames: inNumberFrames
+    )
 }
